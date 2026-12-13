@@ -33,6 +33,7 @@ pub use freestyle::MountRefresh;
 mod opencomputer;
 pub mod placement;
 pub mod slo;
+mod smol;
 pub mod vfs;
 pub mod vm;
 
@@ -273,6 +274,7 @@ pub enum SandboxProviderConfig {
     Chevalier,
     OpenComputer(OpenComputerBackendConfig),
     Freestyle(FreestyleBackendConfig),
+    Smol(SmolBackendConfig),
 }
 
 impl SandboxProviderConfig {
@@ -282,7 +284,94 @@ impl SandboxProviderConfig {
             Self::Chevalier => "chevalier",
             Self::OpenComputer(_) => "opencomputer",
             Self::Freestyle(_) => "freestyle",
+            Self::Smol(_) => "smol",
         }
+    }
+}
+
+/// Smol Machines Cloud (smolmachines.com) provider settings.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+pub struct SmolBackendConfig {
+    #[serde(skip)]
+    pub mount_credentials: Option<MountCredentialMinter>,
+    pub api_url: String,
+    pub api_key: String,
+    pub default_image: String,
+    pub timeout_secs: u64,
+    pub branchable: bool,
+    pub auto_stop_secs: Option<u64>,
+    pub default_cpu_count: Option<u32>,
+    pub default_memory_mb: Option<u32>,
+    pub default_disk_mb: Option<u32>,
+    pub egress_allowlist: Option<Vec<String>>,
+    pub shared_mounts: HashMap<String, ManagedMountConfig>,
+}
+
+impl Default for SmolBackendConfig {
+    fn default() -> Self {
+        Self {
+            mount_credentials: None,
+            api_url: "https://api.smolmachines.com".to_string(),
+            api_key: String::new(),
+            default_image: "library/ubuntu:24.04".to_string(),
+            timeout_secs: 300,
+            branchable: true,
+            auto_stop_secs: None,
+            default_cpu_count: None,
+            default_memory_mb: None,
+            default_disk_mb: None,
+            egress_allowlist: None,
+            shared_mounts: HashMap::new(),
+        }
+    }
+}
+
+impl SmolBackendConfig {
+    pub fn from_env() -> Result<Self> {
+        let mut cfg = Self::default();
+        if let Ok(url) = std::env::var("SMOL_API_URL")
+            && !url.trim().is_empty()
+        {
+            cfg.api_url = url;
+        }
+        cfg.api_key = std::env::var("SMOL_CLOUD_TOKEN")
+            .or_else(|_| std::env::var("SMOL_API_KEY"))
+            .unwrap_or_default();
+        if let Ok(image) = std::env::var("SMOL_DEFAULT_IMAGE")
+            && !image.trim().is_empty()
+        {
+            cfg.default_image = image;
+        }
+        if let Ok(timeout) = std::env::var("SMOL_TIMEOUT_SECS")
+            && !timeout.trim().is_empty()
+        {
+            cfg.timeout_secs = timeout.trim().parse::<u64>().map_err(|err| {
+                SandboxError::InvalidConfig(format!("invalid SMOL_TIMEOUT_SECS: {err}"))
+            })?;
+        }
+        if let Ok(branchable) = std::env::var("SMOL_BRANCHABLE")
+            && !branchable.trim().is_empty()
+        {
+            cfg.branchable = !matches!(
+                branchable.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no"
+            );
+        }
+        if let Ok(auto_stop) = std::env::var("SMOL_AUTO_STOP_SECS")
+            && !auto_stop.trim().is_empty()
+        {
+            cfg.auto_stop_secs = Some(auto_stop.trim().parse::<u64>().map_err(|err| {
+                SandboxError::InvalidConfig(format!("invalid SMOL_AUTO_STOP_SECS: {err}"))
+            })?);
+        }
+        if let Ok(egress_json) = std::env::var("SMOL_EGRESS_ALLOWLIST_JSON")
+            && !egress_json.trim().is_empty()
+        {
+            cfg.egress_allowlist = Some(serde_json::from_str(&egress_json).map_err(|err| {
+                SandboxError::InvalidConfig(format!("invalid SMOL_EGRESS_ALLOWLIST_JSON: {err}"))
+            })?);
+        }
+        Ok(cfg)
     }
 }
 
@@ -1311,6 +1400,7 @@ pub(crate) struct ManagedSandbox {
 enum ManagedControl {
     OpenComputer(opencomputer::OpenComputerControl),
     Freestyle(freestyle::FreestyleControl),
+    Smol(smol::SmolControl),
 }
 
 impl ManagedControl {
@@ -1318,6 +1408,7 @@ impl ManagedControl {
         match self {
             Self::OpenComputer(_) => "opencomputer",
             Self::Freestyle(_) => "freestyle",
+            Self::Smol(_) => "smol",
         }
     }
 
@@ -1325,6 +1416,7 @@ impl ManagedControl {
         match self {
             Self::OpenComputer(control) => control.api_url(),
             Self::Freestyle(control) => control.api_url(),
+            Self::Smol(control) => control.api_url(),
         }
     }
 
@@ -1354,6 +1446,10 @@ impl ManagedControl {
                 .create_sandbox(image, resources, metadata, egress_allowlist, shared_mounts)
                 .await
                 .map(|vm| ManagedSandbox { id: vm.id }),
+            Self::Smol(control) => control
+                .create_sandbox(image, resources, metadata, egress_allowlist, shared_mounts)
+                .await
+                .map(|vm| ManagedSandbox { id: vm.id }),
         }
     }
 
@@ -1368,6 +1464,10 @@ impl ManagedControl {
                     })
             }
             Self::Freestyle(control) => control
+                .get_sandbox(sandbox_id)
+                .await
+                .map(|vm| ManagedSandbox { id: vm.id }),
+            Self::Smol(control) => control
                 .get_sandbox(sandbox_id)
                 .await
                 .map(|vm| ManagedSandbox { id: vm.id }),
@@ -1387,6 +1487,12 @@ impl ManagedControl {
                 .find_by_session_id(session_id)
                 .await?
                 .map(|vm| ManagedSandbox { id: vm.id })),
+            Self::Smol(control) => Ok(control
+                .list_sessions()
+                .await?
+                .into_iter()
+                .find(|session| session.session_id == session_id)
+                .map(|session| ManagedSandbox { id: session.vm_id })),
         }
     }
 
@@ -1395,6 +1501,7 @@ impl ManagedControl {
         match self {
             Self::OpenComputer(control) => control.ensure_running(sandbox_id).await,
             Self::Freestyle(control) => control.ensure_running(sandbox_id).await,
+            Self::Smol(control) => control.ensure_running(sandbox_id).await,
         }
     }
 
@@ -1419,6 +1526,11 @@ impl ManagedControl {
                 tracing::info!(sandbox_id, ?outcome, "guest mounts on attach");
                 Ok(())
             }
+            Self::Smol(control) => {
+                control
+                    .ensure_configured_mounts(sandbox_id, shared_mounts)
+                    .await
+            }
         }
     }
 
@@ -1426,6 +1538,7 @@ impl ManagedControl {
         match self {
             Self::OpenComputer(control) => control.delete_sandbox(sandbox_id).await,
             Self::Freestyle(control) => control.delete_sandbox(sandbox_id).await,
+            Self::Smol(control) => control.delete_sandbox(sandbox_id).await,
         }
     }
 
@@ -1433,6 +1546,7 @@ impl ManagedControl {
         match self {
             Self::OpenComputer(control) => control.list_sessions().await,
             Self::Freestyle(control) => control.list_sessions().await,
+            Self::Smol(control) => control.list_sessions().await,
         }
     }
 
@@ -1440,6 +1554,7 @@ impl ManagedControl {
         match self {
             Self::OpenComputer(control) => control.read_file(sandbox_id, path).await,
             Self::Freestyle(control) => control.read_file(sandbox_id, path).await,
+            Self::Smol(control) => control.read_file(sandbox_id, path).await,
         }
     }
 
@@ -1447,6 +1562,7 @@ impl ManagedControl {
         match self {
             Self::OpenComputer(control) => control.write_file(sandbox_id, path, data).await,
             Self::Freestyle(control) => control.write_file(sandbox_id, path, data).await,
+            Self::Smol(control) => control.write_file(sandbox_id, path, data).await,
         }
     }
 
@@ -1458,6 +1574,7 @@ impl ManagedControl {
         match self {
             Self::OpenComputer(control) => control.list_dir(sandbox_id, path).await,
             Self::Freestyle(control) => control.list_dir(sandbox_id, path).await,
+            Self::Smol(control) => control.list_dir(sandbox_id, path).await,
         }
     }
 
@@ -1465,6 +1582,7 @@ impl ManagedControl {
         match self {
             Self::OpenComputer(control) => control.delete_path(sandbox_id, path).await,
             Self::Freestyle(control) => control.delete_path(sandbox_id, path).await,
+            Self::Smol(control) => control.delete_path(sandbox_id, path).await,
         }
     }
 
@@ -1472,6 +1590,7 @@ impl ManagedControl {
         match self {
             Self::OpenComputer(control) => control.exec(sandbox_id, command, opts).await,
             Self::Freestyle(control) => control.exec(sandbox_id, command, opts).await,
+            Self::Smol(control) => control.exec(sandbox_id, command, opts).await,
         }
     }
 
@@ -1479,6 +1598,7 @@ impl ManagedControl {
         match self {
             Self::OpenComputer(control) => control.shell(sandbox_id, opts).await,
             Self::Freestyle(control) => control.shell(sandbox_id, opts).await,
+            Self::Smol(control) => control.shell(sandbox_id, opts).await,
         }
     }
 
@@ -1492,6 +1612,10 @@ impl ManagedControl {
                 .create_checkpoint(sandbox_id, name)
                 .await
                 .map(|c| c.id),
+            Self::Smol(control) => control
+                .create_checkpoint(sandbox_id, name)
+                .await
+                .map(|c| c.id),
         }
     }
 
@@ -1501,6 +1625,9 @@ impl ManagedControl {
                 "delete_snapshot is not available for OpenComputer sandboxes".to_string(),
             )),
             Self::Freestyle(control) => control.delete_checkpoint(checkpoint_id).await,
+            Self::Smol(_) => Err(SandboxError::Unsupported(
+                "delete_snapshot is not available for Smol Machines sandboxes".to_string(),
+            )),
         }
     }
 
@@ -1528,6 +1655,10 @@ impl ManagedControl {
                 .create_from_checkpoint(checkpoint_id, metadata, egress_allowlist, shared_mounts)
                 .await
                 .map(|vm| ManagedSandbox { id: vm.id }),
+            Self::Smol(control) => control
+                .create_from_checkpoint(checkpoint_id, metadata, egress_allowlist, shared_mounts)
+                .await
+                .map(|vm| ManagedSandbox { id: vm.id }),
         }
     }
 
@@ -1540,6 +1671,7 @@ impl ManagedControl {
         match self {
             Self::OpenComputer(control) => control.fork(sandbox, parent, opts).await,
             Self::Freestyle(control) => control.fork(sandbox, parent, opts).await,
+            Self::Smol(control) => control.fork(sandbox, parent, opts).await,
         }
     }
 
@@ -1556,6 +1688,7 @@ impl ManagedControl {
                 Ok(format!("https://{preview}"))
             }
             Self::Freestyle(control) => control.preview_url(sandbox_id, guest_port).await,
+            Self::Smol(control) => control.preview_url(sandbox_id, guest_port).await,
         }
     }
 
@@ -1563,7 +1696,7 @@ impl ManagedControl {
     /// Callers on that network reach the guest directly at it, with no public hostname.
     async fn private_address(&self, sandbox_id: &str) -> Result<Option<String>> {
         match self {
-            Self::OpenComputer(_) => Ok(None),
+            Self::OpenComputer(_) | Self::Smol(_) => Ok(None),
             Self::Freestyle(control) => control.private_address(sandbox_id).await,
         }
     }
@@ -1576,12 +1709,14 @@ impl ManagedControl {
                 .await?
                 .state
                 .as_proto_state()),
+            Self::Smol(control) => Ok(control.get_sandbox(sandbox_id).await?.proto_state()),
         }
     }
 
     async fn vm_action(&self, sandbox_id: &str, action: SessionVmAction) -> Result<i32> {
         match self {
             Self::OpenComputer(control) => control.vm_action(sandbox_id, action).await,
+            Self::Smol(control) => control.vm_action(sandbox_id, action).await,
             Self::Freestyle(control) => {
                 let action = match action {
                     SessionVmAction::Start | SessionVmAction::Resume => {
@@ -5252,6 +5387,11 @@ impl Sandbox {
             SandboxProviderConfig::Freestyle(freestyle_config) => {
                 return Ok(ControlBackend::Managed(ManagedControl::Freestyle(
                     freestyle::FreestyleControl::new(freestyle_config.clone())?,
+                )));
+            }
+            SandboxProviderConfig::Smol(smol_config) => {
+                return Ok(ControlBackend::Managed(ManagedControl::Smol(
+                    smol::SmolControl::new(smol_config.clone())?,
                 )));
             }
             SandboxProviderConfig::Chevalier => {}

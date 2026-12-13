@@ -1,0 +1,1002 @@
+// @dive-file: Smol Machines Cloud transport backing the chevalier-sandbox facade.
+// @dive-rel: Called only by ManagedControl::Smol so Nym and chevalier consumers keep one sandbox API.
+
+use std::collections::HashMap;
+
+use reqwest::{Client, StatusCode};
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use uuid::Uuid;
+
+use crate::proto::bracket::portproxy::v1::DirectoryEntry;
+use crate::proto::vmd::v1::VmState;
+use crate::{
+    ExecEvent, ExecHandle, ExecInput, ExecOptions, ForkOptions, ForkResult,
+    MOUNT_CREDENTIAL_PLACEHOLDER, Result, Sandbox, SandboxError, Session, SessionInfo,
+    SessionVmAction, SharedMount, ShellHandle, ShellOptions, SmolBackendConfig,
+    render_shared_mount_template,
+};
+
+const DEFAULT_IMAGE: &str = "library/ubuntu:24.04";
+
+#[derive(Clone)]
+pub(crate) struct SmolControl {
+    cfg: SmolBackendConfig,
+    client: Client,
+}
+
+impl SmolControl {
+    pub(crate) fn new(mut cfg: SmolBackendConfig) -> Result<Self> {
+        cfg.api_url = normalize_api_url(&cfg.api_url)?;
+        cfg.default_image = cfg.default_image.trim().to_string();
+        if cfg.default_image.is_empty() {
+            cfg.default_image = DEFAULT_IMAGE.to_string();
+        }
+        if cfg.api_key.trim().is_empty() {
+            return Err(SandboxError::InvalidConfig(
+                "SMOL_CLOUD_TOKEN (or SMOL_API_KEY) is required when SandboxConfig.provider is Smol"
+                    .to_string(),
+            ));
+        }
+        Ok(Self {
+            cfg,
+            client: Client::builder()
+                .user_agent("chevalier-smol/1")
+                .build()
+                .map_err(|error| SandboxError::InvalidConfig(error.to_string()))?,
+        })
+    }
+
+    pub(crate) fn api_url(&self) -> &str {
+        &self.cfg.api_url
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.cfg.api_url)
+    }
+
+    fn machine_url(&self, machine_id: &str, suffix: &str) -> String {
+        self.url(&format!("/v1/machines/{machine_id}{suffix}"))
+    }
+
+    async fn send(&self, builder: reqwest::RequestBuilder) -> Result<reqwest::Response> {
+        let response = builder
+            .bearer_auth(&self.cfg.api_key)
+            .send()
+            .await
+            .map_err(|err| SandboxError::DaemonUnavailable(format!("smol cloud request: {err}")))?;
+        if response.status().is_success() {
+            return Ok(response);
+        }
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        Err(map_http_error(status, &body))
+    }
+
+    async fn send_empty(&self, builder: reqwest::RequestBuilder) -> Result<()> {
+        let _ = self.send(builder).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn create_sandbox(
+        &self,
+        image: Option<String>,
+        resources: Option<crate::ResourceLimits>,
+        metadata: HashMap<String, String>,
+        egress_allowlist: Option<Vec<String>>,
+        _shared_mounts: &[SharedMount],
+    ) -> Result<SmolMachine> {
+        let reference = image
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| self.cfg.default_image.clone());
+        let name = metadata
+            .get("session_id")
+            .cloned()
+            .unwrap_or_else(|| format!("nym-{}", Uuid::new_v4().simple()));
+        let allowlist = egress_allowlist.or_else(|| self.cfg.egress_allowlist.clone());
+        let network = Some(match allowlist.filter(|list| !list.is_empty()) {
+            Some(cidrs) if cidrs.iter().all(|c| c.contains('/')) => SmolNetwork {
+                mode: "allowCidrs".to_string(),
+                cidrs: Some(cidrs),
+            },
+            Some(_) => {
+                return Err(SandboxError::Unsupported(
+                    "smol machines egress allowlist only supports CIDR ranges, not domain names"
+                        .to_string(),
+                ));
+            }
+            None => SmolNetwork {
+                mode: "open".to_string(),
+                cidrs: None,
+            },
+        });
+
+        let machine: SmolMachine = if let Some(ckpt_id) = reference
+            .strip_prefix("checkpoint:")
+            .or_else(|| reference.starts_with("ckpt-").then_some(reference.as_str()))
+        {
+            let body = RestoreCheckpointBody {
+                name: Some(sanitize_name(&name)),
+                branchable: Some(self.cfg.branchable),
+                start: Some(true),
+                wait_ready: Some(true),
+                labels: (!metadata.is_empty()).then_some(metadata),
+                network,
+            };
+            let response = self
+                .send(
+                    self.client
+                        .post(self.url(&format!("/v1/checkpoints/{ckpt_id}/restore")))
+                        .json(&body),
+                )
+                .await?;
+            decode_json(response, "restore smol checkpoint").await?
+        } else {
+            let source = if reference.starts_with("docker://") {
+                SmolSource {
+                    kind: "oci".to_string(),
+                    reference: reference.trim_start_matches("docker://").to_string(),
+                }
+            } else {
+                SmolSource {
+                    kind: "smolmachine".to_string(),
+                    reference,
+                }
+            };
+            let resources_body = build_resources(resources.as_ref(), &self.cfg);
+            let body = CreateMachineBody {
+                name: Some(sanitize_name(&name)),
+                source,
+                branchable: Some(self.cfg.branchable),
+                start: Some(true),
+                wait_ready: Some(true),
+                auto_stop_seconds: self.cfg.auto_stop_secs,
+                labels: (!metadata.is_empty()).then_some(metadata),
+                resources: resources_body,
+                network,
+            };
+            let response = self
+                .send(self.client.post(self.url("/v1/machines")).json(&body))
+                .await?;
+            decode_json(response, "create smol machine").await?
+        };
+        if let Err(err) = self
+            .ensure_configured_mounts(&machine.id, _shared_mounts)
+            .await
+        {
+            let _ = self.delete_sandbox(&machine.id).await;
+            return Err(err);
+        }
+        Ok(machine)
+    }
+
+    /// Launches any configured guest-side FUSE mounts (such as NymFS over HTTPS to Nym's
+    /// VFS gateway) inside the Smol microVM. Credentials are passed via exec `env`, never argv.
+    pub(crate) async fn ensure_configured_mounts(
+        &self,
+        machine_id: &str,
+        shared_mounts: &[SharedMount],
+    ) -> Result<()> {
+        if shared_mounts.is_empty() || self.cfg.shared_mounts.is_empty() {
+            return Ok(());
+        }
+        for shared in shared_mounts {
+            let Some(template) = self
+                .cfg
+                .shared_mounts
+                .get(&shared.mount_tag)
+                .or_else(|| self.cfg.shared_mounts.get("*"))
+            else {
+                continue;
+            };
+            if template.command.is_empty() {
+                continue;
+            }
+            let mount_path = if !template.path.trim().is_empty() {
+                render_shared_mount_template(&template.path, shared, None)
+            } else {
+                shared.guest_path.clone()
+            };
+            let minted = self
+                .cfg
+                .mount_credentials
+                .as_ref()
+                .and_then(|minter| minter.mint(shared, machine_id));
+            let render_val = |raw: &str| {
+                let mut out = render_shared_mount_template(raw, shared, Some(&mount_path));
+                if let Some(token) = minted.as_deref()
+                    && out.contains(MOUNT_CREDENTIAL_PLACEHOLDER)
+                {
+                    out = out.replace(MOUNT_CREDENTIAL_PLACEHOLDER, token);
+                }
+                out
+            };
+            let mut env: HashMap<String, String> = template
+                .env
+                .iter()
+                .map(|(k, v)| (k.clone(), render_val(v)))
+                .collect();
+            for (k, v) in &template.secrets {
+                env.insert(k.clone(), render_val(v));
+            }
+            let cmd_line = template
+                .command
+                .iter()
+                .map(|arg| {
+                    shell_quote(&render_shared_mount_template(
+                        arg,
+                        shared,
+                        Some(&mount_path),
+                    ))
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let launch = format!(
+                "mkdir -p {mp} && if ! mountpoint -q {mp} 2>/dev/null; then \
+                   nohup {cmd_line} >/tmp/chevalier-mount-{tag}.log 2>&1 </dev/null & \
+                   for i in $(seq 1 50); do mountpoint -q {mp} 2>/dev/null && exit 0; sleep 0.1; done; \
+                   tail -n 20 /tmp/chevalier-mount-{tag}.log >&2; exit 1; \
+                 fi",
+                mp = shell_quote(&mount_path),
+                tag = sanitize_name(&shared.mount_tag),
+            );
+            let res = self
+                .exec_raw(
+                    machine_id,
+                    vec!["sh".into(), "-lc".into(), launch],
+                    env,
+                    None,
+                    Some(30),
+                )
+                .await?;
+            if res.exit_code != 0 {
+                return Err(SandboxError::DaemonUnavailable(format!(
+                    "smol mount '{}' failed (exit {}): {}",
+                    shared.mount_tag, res.exit_code, res.stderr
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn get_sandbox(&self, machine_id: &str) -> Result<SmolMachine> {
+        let response = self
+            .send(self.client.get(self.machine_url(machine_id, "")))
+            .await?;
+        decode_json(response, "get smol machine").await
+    }
+
+    pub(crate) async fn ensure_running(&self, machine_id: &str) -> Result<()> {
+        let machine = self.get_sandbox(machine_id).await?;
+        match machine.state.as_deref().unwrap_or("") {
+            "started" | "running" => Ok(()),
+            "paused" | "stopped" | "created" => {
+                self.send_empty(self.client.post(self.machine_url(machine_id, "/start")))
+                    .await
+            }
+            other => Err(SandboxError::InvalidResponse(format!(
+                "smol machine {machine_id} cannot start from state {other}"
+            ))),
+        }
+    }
+
+    pub(crate) async fn vm_action(&self, machine_id: &str, action: SessionVmAction) -> Result<i32> {
+        match action {
+            SessionVmAction::Start | SessionVmAction::Resume => {
+                self.send_empty(self.client.post(self.machine_url(machine_id, "/start")))
+                    .await?;
+                Ok(VmState::Running as i32)
+            }
+            SessionVmAction::Pause => {
+                self.send_empty(self.client.post(self.machine_url(machine_id, "/pause")))
+                    .await?;
+                Ok(VmState::Paused as i32)
+            }
+            SessionVmAction::Stop => {
+                self.send_empty(self.client.post(self.machine_url(machine_id, "/stop")))
+                    .await?;
+                Ok(VmState::Stopped as i32)
+            }
+            SessionVmAction::Restart => {
+                let _ = self
+                    .send_empty(self.client.post(self.machine_url(machine_id, "/stop")))
+                    .await;
+                self.send_empty(self.client.post(self.machine_url(machine_id, "/start")))
+                    .await?;
+                Ok(VmState::Running as i32)
+            }
+        }
+    }
+
+    pub(crate) async fn delete_sandbox(&self, machine_id: &str) -> Result<()> {
+        match self
+            .send_empty(self.client.delete(self.machine_url(machine_id, "")))
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(SandboxError::SessionNotFound(_)) => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(crate) async fn list_sessions(&self) -> Result<Vec<SessionInfo>> {
+        let response = self.send(self.client.get(self.url("/v1/machines"))).await?;
+        let text = response.text().await.map_err(|err| {
+            SandboxError::InvalidResponse(format!("list smol machines read: {err}"))
+        })?;
+        let machines: Vec<SmolMachine> = if text.trim_start().starts_with('[') {
+            serde_json::from_str(&text)
+        } else {
+            serde_json::from_str::<MachineListWrapper>(&text).map(|w| w.machines)
+        }
+        .map_err(|err| {
+            SandboxError::InvalidResponse(format!("list smol machines decode: {err}"))
+        })?;
+
+        Ok(machines
+            .into_iter()
+            .map(|m| {
+                let session_id = m
+                    .labels
+                    .get("session_id")
+                    .cloned()
+                    .unwrap_or_else(|| m.id.clone());
+                let state = m.proto_state();
+                SessionInfo {
+                    session_id,
+                    vm_id: m.id.clone(),
+                    name: m.name.unwrap_or(m.id),
+                    state,
+                    parent_session_id: m.parent_machine_id,
+                    fork_id: m.root_checkpoint_id,
+                    metadata: m.labels,
+                }
+            })
+            .collect())
+    }
+
+    pub(crate) async fn read_file(&self, machine_id: &str, path: &str) -> Result<Vec<u8>> {
+        let encoded = encode_file_path(path);
+        let response = self
+            .send(
+                self.client
+                    .get(self.machine_url(machine_id, &format!("/files/{encoded}"))),
+            )
+            .await?;
+        response
+            .bytes()
+            .await
+            .map(|b| b.to_vec())
+            .map_err(|err| SandboxError::InvalidResponse(format!("smol read_file: {err}")))
+    }
+
+    pub(crate) async fn write_file(
+        &self,
+        machine_id: &str,
+        path: &str,
+        data: Vec<u8>,
+    ) -> Result<()> {
+        let encoded = encode_file_path(path);
+        self.send_empty(
+            self.client
+                .put(self.machine_url(machine_id, &format!("/files/{encoded}")))
+                .body(data),
+        )
+        .await
+    }
+
+    pub(crate) async fn list_dir(
+        &self,
+        machine_id: &str,
+        path: &str,
+    ) -> Result<Vec<DirectoryEntry>> {
+        let quoted = shell_quote(path);
+        let script = format!(
+            "for f in {quoted}/* {quoted}/.*; do \
+               [ -e \"$f\" ] || [ -L \"$f\" ] || continue; \
+               b=$(basename \"$f\"); \
+               [ \"$b\" = \".\" ] || [ \"$b\" = \"..\" ] && continue; \
+               if [ -L \"$f\" ]; then t=l; elif [ -d \"$f\" ]; then t=d; else t=f; fi; \
+               printf '%s\\t%s\\n' \"$t\" \"$b\"; \
+             done"
+        );
+        let res = self
+            .exec_raw(
+                machine_id,
+                vec!["sh".into(), "-lc".into(), script],
+                HashMap::new(),
+                None,
+                Some(30),
+            )
+            .await?;
+        let mut entries = Vec::new();
+        for line in res.stdout.lines() {
+            if let Some((kind, name)) = line.split_once('\t') {
+                entries.push(DirectoryEntry {
+                    name: name.to_string(),
+                    is_dir: kind == "d",
+                    is_symlink: kind == "l",
+                });
+            }
+        }
+        Ok(entries)
+    }
+
+    pub(crate) async fn delete_path(&self, machine_id: &str, path: &str) -> Result<()> {
+        let quoted = shell_quote(path);
+        let res = self
+            .exec_raw(
+                machine_id,
+                vec!["sh".into(), "-lc".into(), format!("rm -rf -- {quoted}")],
+                HashMap::new(),
+                None,
+                Some(30),
+            )
+            .await?;
+        if res.exit_code != 0 {
+            return Err(SandboxError::DaemonUnavailable(format!(
+                "smol delete_path failed (exit {}): {}",
+                res.exit_code, res.stderr
+            )));
+        }
+        Ok(())
+    }
+
+    async fn exec_raw(
+        &self,
+        machine_id: &str,
+        command: Vec<String>,
+        env: HashMap<String, String>,
+        cwd: Option<String>,
+        timeout_secs: Option<u64>,
+    ) -> Result<SmolExecResponse> {
+        let body = SmolExecBody {
+            command,
+            cwd,
+            env: (!env.is_empty()).then_some(env),
+            timeout_seconds: timeout_secs.or(Some(self.cfg.timeout_secs)),
+            background: None,
+        };
+        let response = self
+            .send(
+                self.client
+                    .post(self.machine_url(machine_id, "/exec"))
+                    .json(&body),
+            )
+            .await?;
+        decode_json(response, "exec on smol machine").await
+    }
+
+    pub(crate) async fn exec(
+        &self,
+        machine_id: &str,
+        command: &str,
+        opts: ExecOptions,
+    ) -> Result<ExecHandle> {
+        let shell = opts.shell.unwrap_or_else(|| "/bin/sh".to_string());
+        let argv = vec![shell, "-lc".to_string(), command.to_string()];
+        let env = opts.env;
+        let timeout_secs = opts.timeout_secs.and_then(|v| u64::try_from(v).ok());
+        let (input_tx, _input_rx) = mpsc::channel::<ExecInput>(16);
+        let (event_tx, event_rx) = mpsc::channel::<Result<ExecEvent>>(16);
+        let control = self.clone();
+        let mid = machine_id.to_string();
+
+        tokio::spawn(async move {
+            match control.exec_raw(&mid, argv, env, None, timeout_secs).await {
+                Ok(res) => {
+                    if !res.stdout.is_empty() {
+                        let _ = event_tx
+                            .send(Ok(ExecEvent::Stdout(res.stdout.into_bytes())))
+                            .await;
+                    }
+                    if !res.stderr.is_empty() {
+                        let _ = event_tx
+                            .send(Ok(ExecEvent::Stderr(res.stderr.into_bytes())))
+                            .await;
+                    }
+                    let _ = event_tx.send(Ok(ExecEvent::Exit(res.exit_code))).await;
+                }
+                Err(err) => {
+                    let _ = event_tx.send(Err(err)).await;
+                }
+            }
+        });
+
+        Ok(ExecHandle {
+            input: input_tx.into(),
+            events: Box::pin(ReceiverStream::new(event_rx)),
+        })
+    }
+
+    pub(crate) async fn shell(
+        &self,
+        _machine_id: &str,
+        _opts: ShellOptions,
+    ) -> Result<ShellHandle> {
+        Err(SandboxError::Unsupported(
+            "interactive PTY shell is not yet implemented for Smol Machines; use exec".to_string(),
+        ))
+    }
+
+    pub(crate) async fn create_checkpoint(
+        &self,
+        machine_id: &str,
+        _name: &str,
+    ) -> Result<SmolCheckpoint> {
+        let response = self
+            .send(
+                self.client
+                    .post(self.machine_url(machine_id, "/checkpoints")),
+            )
+            .await?;
+        decode_json(response, "create smol checkpoint").await
+    }
+
+    pub(crate) async fn create_from_checkpoint(
+        &self,
+        checkpoint_id: &str,
+        metadata: HashMap<String, String>,
+        egress_allowlist: Option<Vec<String>>,
+        shared_mounts: &[SharedMount],
+    ) -> Result<SmolMachine> {
+        self.create_sandbox(
+            Some(format!("checkpoint:{checkpoint_id}")),
+            None,
+            metadata,
+            egress_allowlist,
+            shared_mounts,
+        )
+        .await
+    }
+
+    pub(crate) async fn fork(
+        &self,
+        sandbox: Sandbox,
+        parent: &Session,
+        opts: ForkOptions,
+    ) -> Result<ForkResult> {
+        let fork_name = opts
+            .child_name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+            .map(sanitize_name)
+            .unwrap_or_else(|| format!("nym-fork-{}", Uuid::new_v4().simple()));
+        let body = SmolForkBody {
+            name: fork_name,
+            branchable: Some(self.cfg.branchable),
+            labels: (!opts.child_metadata.is_empty()).then_some(opts.child_metadata),
+        };
+        let response = self
+            .send(
+                self.client
+                    .post(self.machine_url(parent.vm_id(), "/fork"))
+                    .json(&body),
+            )
+            .await?;
+        let child: SmolMachine = decode_json(response, "fork smol machine").await?;
+        let child_session_id = child.id.clone();
+        let fork_id = child
+            .root_checkpoint_id
+            .clone()
+            .unwrap_or_else(|| child.id.clone());
+        let session = Session::new_with_backend(
+            sandbox,
+            child_session_id.clone(),
+            child.id,
+            self.api_url().to_string(),
+            None,
+            parent.shared_mounts.as_ref().clone(),
+        );
+        Ok(ForkResult {
+            parent_session_id: parent.session_id().to_string(),
+            child_session_id,
+            fork_id,
+            child: session,
+        })
+    }
+
+    pub(crate) async fn preview_url(&self, machine_id: &str, guest_port: u16) -> Result<String> {
+        let response = self
+            .send(
+                self.client
+                    .post(self.machine_url(machine_id, "/port-links")),
+            )
+            .await?;
+        let links: SmolPortLinks = decode_json(response, "smol port-links").await?;
+        let port_key = guest_port.to_string();
+        if let Some(url) = links.urls.get(&port_key) {
+            return Ok(url.clone());
+        }
+        Err(SandboxError::Unsupported(format!(
+            "Smol Machines did not return a port link for guest port {guest_port}"
+        )))
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SmolMachine {
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub parent_machine_id: Option<String>,
+    #[serde(default)]
+    pub root_checkpoint_id: Option<String>,
+    #[serde(default)]
+    pub labels: HashMap<String, String>,
+}
+
+impl SmolMachine {
+    pub(crate) fn proto_state(&self) -> i32 {
+        match self.state.as_deref().unwrap_or("") {
+            "started" | "running" => VmState::Running as i32,
+            "paused" => VmState::Paused as i32,
+            "stopped" | "created" => VmState::Stopped as i32,
+            _ => VmState::Unspecified as i32,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct MachineListWrapper {
+    #[serde(default)]
+    machines: Vec<SmolMachine>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SmolSource {
+    #[serde(rename = "type")]
+    kind: String,
+    reference: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SmolNetwork {
+    mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cidrs: Option<Vec<String>>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SmolResources {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cpus: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    memory_mib: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disk_mib: Option<u32>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RestoreCheckpointBody {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    branchable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wait_ready: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    labels: Option<HashMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    network: Option<SmolNetwork>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateMachineBody {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    source: SmolSource,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    branchable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wait_ready: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auto_stop_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    labels: Option<HashMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resources: Option<SmolResources>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    network: Option<SmolNetwork>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SmolExecBody {
+    command: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    env: Option<HashMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timeout_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    background: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SmolExecResponse {
+    #[serde(default)]
+    stdout: String,
+    #[serde(default)]
+    stderr: String,
+    #[serde(default)]
+    exit_code: i32,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SmolForkBody {
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    branchable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    labels: Option<HashMap<String, String>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SmolCheckpoint {
+    pub id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SmolPortLinks {
+    #[serde(default)]
+    urls: HashMap<String, String>,
+}
+
+fn build_resources(
+    limits: Option<&crate::ResourceLimits>,
+    cfg: &SmolBackendConfig,
+) -> Option<SmolResources> {
+    let cpus = limits
+        .and_then(|l| u32::try_from(l.vcpu).ok().filter(|v| *v > 0))
+        .or(cfg.default_cpu_count);
+    let memory_mib = limits
+        .and_then(|l| u32::try_from(l.memory_mb).ok().filter(|v| *v > 0))
+        .or(cfg.default_memory_mb);
+    let disk_mib = limits
+        .and_then(|l| {
+            u32::try_from(l.disk_gb)
+                .ok()
+                .filter(|v| *v > 0)
+                .map(|gb| gb * 1024)
+        })
+        .or(cfg.default_disk_mb);
+    if cpus.is_none() && memory_mib.is_none() && disk_mib.is_none() {
+        None
+    } else {
+        Some(SmolResources {
+            cpus,
+            memory_mib,
+            disk_mib,
+        })
+    }
+}
+
+fn normalize_api_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(SandboxError::InvalidConfig(
+            "SMOL_API_URL cannot be empty".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn encode_file_path(path: &str) -> String {
+    path.trim_start_matches('/')
+        .split('/')
+        .map(|segment| {
+            let mut out = String::with_capacity(segment.len());
+            for byte in segment.bytes() {
+                if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+                    out.push(byte as char);
+                } else {
+                    out.push_str(&format!("%{byte:02X}"));
+                }
+            }
+            out
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn sanitize_name(raw: &str) -> String {
+    let mut out: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if out.len() > 48 {
+        out.truncate(48);
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        format!("nym-{}", Uuid::new_v4().simple())
+    } else {
+        trimmed
+    }
+}
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+async fn decode_json<T: for<'de> Deserialize<'de>>(
+    response: reqwest::Response,
+    context: &str,
+) -> Result<T> {
+    let text = response
+        .text()
+        .await
+        .map_err(|err| SandboxError::InvalidResponse(format!("{context}: read body: {err}")))?;
+    serde_json::from_str(&text).map_err(|err| {
+        SandboxError::InvalidResponse(format!("{context}: decode json: {err}: {text}"))
+    })
+}
+
+fn map_http_error(status: StatusCode, body: &str) -> SandboxError {
+    let msg = format!("smol cloud HTTP {}: {}", status.as_u16(), body.trim());
+    match status {
+        StatusCode::NOT_FOUND => SandboxError::SessionNotFound(msg),
+        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
+            SandboxError::InvalidConfig(msg)
+        }
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => SandboxError::InvalidConfig(msg),
+        _ => SandboxError::DaemonUnavailable(msg),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_name_handles_uuids_and_symbols() {
+        assert_eq!(sanitize_name("Nym/Session:123"), "nym-session-123");
+        assert!(!sanitize_name("///").is_empty());
+    }
+
+    #[test]
+    fn encode_file_path_percent_encodes_reserved_chars_per_segment() {
+        assert_eq!(
+            encode_file_path("/tmp/my file?a=1#frag%20.txt"),
+            "tmp/my%20file%3Fa%3D1%23frag%2520.txt"
+        );
+    }
+
+    #[test]
+    fn machine_state_maps_to_proto_vm_state() {
+        let m = SmolMachine {
+            id: "mach-1".into(),
+            name: None,
+            state: Some("started".into()),
+            parent_machine_id: None,
+            root_checkpoint_id: None,
+            labels: HashMap::new(),
+        };
+        assert_eq!(m.proto_state(), VmState::Running as i32);
+    }
+
+    #[tokio::test]
+    #[ignore = "live smol cloud test; run with SMOL_CLOUD_TOKEN set"]
+    async fn live_smol_create_exec_fork_delete() {
+        let cfg = SmolBackendConfig::from_env().expect("SMOL_CLOUD_TOKEN must be set");
+        let control = SmolControl::new(cfg).expect("smol control");
+        let mut labels = HashMap::new();
+        labels.insert(
+            "session_id".into(),
+            format!("test-{}", Uuid::new_v4().simple()),
+        );
+        let created = control
+            .create_sandbox(
+                Some("library/alpine:latest".into()),
+                None,
+                labels,
+                None,
+                &[],
+            )
+            .await
+            .expect("create smol machine");
+
+        // Write a file in parent, verify exec, then live CoW fork and diverge.
+        let write_res = control
+            .exec_raw(
+                &created.id,
+                vec![
+                    "sh".into(),
+                    "-lc".into(),
+                    "echo parent-state > /tmp/state.txt && cat /tmp/state.txt".into(),
+                ],
+                HashMap::new(),
+                None,
+                Some(30),
+            )
+            .await
+            .expect("exec write on parent");
+        assert_eq!(write_res.exit_code, 0);
+        assert!(write_res.stdout.contains("parent-state"));
+
+        // Live CoW fork
+        let fork_body = SmolForkBody {
+            name: format!("test-fork-{}", Uuid::new_v4().simple()),
+            branchable: Some(true),
+            labels: None,
+        };
+        let fork_resp = control
+            .send(
+                control
+                    .client
+                    .post(control.machine_url(&created.id, "/fork"))
+                    .json(&fork_body),
+            )
+            .await
+            .expect("fork smol machine");
+        let forked: SmolMachine = decode_json(fork_resp, "fork test")
+            .await
+            .expect("decode fork");
+
+        // Fork sees parent's file, mutates it independently, parent stays untouched.
+        let fork_res = control
+            .exec_raw(
+                &forked.id,
+                vec![
+                    "sh".into(),
+                    "-lc".into(),
+                    "cat /tmp/state.txt && echo fork-state > /tmp/state.txt".into(),
+                ],
+                HashMap::new(),
+                None,
+                Some(30),
+            )
+            .await
+            .expect("exec on fork");
+        assert_eq!(fork_res.exit_code, 0);
+        assert!(fork_res.stdout.contains("parent-state"));
+
+        let parent_check = control
+            .exec_raw(
+                &created.id,
+                vec!["sh".into(), "-lc".into(), "cat /tmp/state.txt".into()],
+                HashMap::new(),
+                None,
+                Some(30),
+            )
+            .await
+            .expect("re-check parent");
+        assert_eq!(parent_check.stdout.trim(), "parent-state");
+
+        control
+            .delete_sandbox(&forked.id)
+            .await
+            .expect("delete fork");
+        control
+            .delete_sandbox(&created.id)
+            .await
+            .expect("delete parent");
+    }
+}
