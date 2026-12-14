@@ -2,7 +2,9 @@
 // @dive-rel: Called only by ManagedControl::Smol so Nym and chevalier consumers keep one sandbox API.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -19,6 +21,8 @@ use crate::{
 };
 
 const DEFAULT_IMAGE: &str = "library/ubuntu:24.04";
+const READY_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
+const READY_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Clone)]
 pub(crate) struct SmolControl {
@@ -60,18 +64,28 @@ impl SmolControl {
         self.url(&format!("/v1/machines/{machine_id}{suffix}"))
     }
 
-    async fn send(&self, builder: reqwest::RequestBuilder) -> Result<reqwest::Response> {
+    async fn send_raw(
+        &self,
+        builder: reqwest::RequestBuilder,
+    ) -> Result<std::result::Result<reqwest::Response, (StatusCode, String)>> {
         let response = builder
             .bearer_auth(&self.cfg.api_key)
             .send()
             .await
             .map_err(|err| SandboxError::DaemonUnavailable(format!("smol cloud request: {err}")))?;
         if response.status().is_success() {
-            return Ok(response);
+            return Ok(Ok(response));
         }
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
-        Err(map_http_error(status, &body))
+        Ok(Err((status, body)))
+    }
+
+    async fn send(&self, builder: reqwest::RequestBuilder) -> Result<reqwest::Response> {
+        match self.send_raw(builder).await? {
+            Ok(response) => Ok(response),
+            Err((status, body)) => Err(map_http_error(status, &body)),
+        }
     }
 
     async fn send_empty(&self, builder: reqwest::RequestBuilder) -> Result<()> {
@@ -92,7 +106,8 @@ impl SmolControl {
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| self.cfg.default_image.clone());
         let name = metadata
-            .get("session_id")
+            .get(crate::META_SESSION_ID)
+            .or_else(|| metadata.get("session_id"))
             .cloned()
             .unwrap_or_else(|| format!("nym-{}", Uuid::new_v4().simple()));
         let allowlist = egress_allowlist.or_else(|| self.cfg.egress_allowlist.clone());
@@ -136,7 +151,7 @@ impl SmolControl {
         } else {
             let source = if reference.starts_with("docker://") {
                 SmolSource {
-                    kind: "oci".to_string(),
+                    kind: "image".to_string(),
                     reference: reference.trim_start_matches("docker://").to_string(),
                 }
             } else {
@@ -269,42 +284,138 @@ impl SmolControl {
     }
 
     pub(crate) async fn ensure_running(&self, machine_id: &str) -> Result<()> {
-        let machine = self.get_sandbox(machine_id).await?;
-        match machine.state.as_deref().unwrap_or("") {
-            "started" | "running" => Ok(()),
-            "paused" | "stopped" | "created" => {
-                self.send_empty(self.client.post(self.machine_url(machine_id, "/start")))
-                    .await
+        let deadline = Instant::now() + READY_WAIT_TIMEOUT;
+        loop {
+            let machine = self.get_sandbox(machine_id).await?;
+            match machine.state.as_deref().unwrap_or("") {
+                "started" | "running" => {
+                    if machine.ready {
+                        return Ok(());
+                    }
+                }
+                "paused" => {
+                    match self
+                        .send_raw(self.client.post(self.machine_url(machine_id, "/resume")))
+                        .await?
+                    {
+                        Ok(response) => {
+                            if let Ok(resumed) =
+                                decode_json::<SmolMachine>(response, "resume smol machine").await
+                                && matches!(
+                                    resumed.state.as_deref(),
+                                    Some("started") | Some("running")
+                                )
+                                && resumed.ready
+                            {
+                                return Ok(());
+                            }
+                        }
+                        Err((StatusCode::CONFLICT, body)) => {
+                            // A freshly paused machine may still be finishing its durable checkpoint
+                            // upload (409 "No durable saved execution is ready") or transitioning;
+                            // retry until the deadline.
+                            if Instant::now() >= deadline {
+                                return Err(map_http_error(StatusCode::CONFLICT, &body));
+                            }
+                        }
+                        Err((status, body)) => return Err(map_http_error(status, &body)),
+                    }
+                }
+                "stopped" | "created" => {
+                    match self
+                        .send_raw(self.client.post(self.machine_url(machine_id, "/start")))
+                        .await?
+                    {
+                        Ok(response) => {
+                            if let Ok(started) =
+                                decode_json::<SmolMachine>(response, "start smol machine").await
+                                && matches!(
+                                    started.state.as_deref(),
+                                    Some("started") | Some("running")
+                                )
+                                && started.ready
+                            {
+                                return Ok(());
+                            }
+                        }
+                        Err((StatusCode::CONFLICT, body)) => {
+                            // Race with a pending/durable pause or concurrent start: re-read state
+                            // on the next iteration so a paused machine routes through /resume.
+                            if Instant::now() >= deadline {
+                                return Err(map_http_error(StatusCode::CONFLICT, &body));
+                            }
+                        }
+                        Err((status, body)) => return Err(map_http_error(status, &body)),
+                    }
+                }
+                "pausing" | "starting" | "resuming" | "stopping" | "creating" => {}
+                "error" => {
+                    let detail = machine
+                        .error
+                        .as_deref()
+                        .unwrap_or("machine entered error state");
+                    return Err(SandboxError::DaemonUnavailable(format!(
+                        "smol machine {machine_id} is in error state: {detail}"
+                    )));
+                }
+                other => {
+                    return Err(SandboxError::InvalidResponse(format!(
+                        "smol machine {machine_id} cannot start from state {other}"
+                    )));
+                }
             }
-            other => Err(SandboxError::InvalidResponse(format!(
-                "smol machine {machine_id} cannot start from state {other}"
-            ))),
+
+            if Instant::now() >= deadline {
+                return Err(SandboxError::DaemonUnavailable(format!(
+                    "timed out waiting for smol machine {machine_id} to become ready (last state: {}, ready: {})",
+                    machine.state.as_deref().unwrap_or("unknown"),
+                    machine.ready
+                )));
+            }
+            tokio::time::sleep(READY_POLL_INTERVAL).await;
         }
     }
 
     pub(crate) async fn vm_action(&self, machine_id: &str, action: SessionVmAction) -> Result<i32> {
         match action {
             SessionVmAction::Start | SessionVmAction::Resume => {
-                self.send_empty(self.client.post(self.machine_url(machine_id, "/start")))
-                    .await?;
+                self.ensure_running(machine_id).await?;
                 Ok(VmState::Running as i32)
             }
             SessionVmAction::Pause => {
-                self.send_empty(self.client.post(self.machine_url(machine_id, "/pause")))
-                    .await?;
-                Ok(VmState::Paused as i32)
+                let machine = self.get_sandbox(machine_id).await?;
+                match machine.state.as_deref().unwrap_or("") {
+                    "paused" | "pausing" => Ok(VmState::Paused as i32),
+                    "stopped" | "stopping" | "created" => Ok(VmState::Stopped as i32),
+                    _ => {
+                        self.send_empty(self.client.post(self.machine_url(machine_id, "/pause")))
+                            .await?;
+                        Ok(VmState::Paused as i32)
+                    }
+                }
             }
             SessionVmAction::Stop => {
-                self.send_empty(self.client.post(self.machine_url(machine_id, "/stop")))
-                    .await?;
-                Ok(VmState::Stopped as i32)
+                let machine = self.get_sandbox(machine_id).await?;
+                match machine.state.as_deref().unwrap_or("") {
+                    "stopped" | "stopping" | "created" => Ok(VmState::Stopped as i32),
+                    // Smol Cloud rejects POST /stop with 409 when a durable pause checkpoint
+                    // exists; compute is already halted, so keep the paused state.
+                    "paused" | "pausing" => Ok(VmState::Paused as i32),
+                    _ => {
+                        self.send_empty(self.client.post(self.machine_url(machine_id, "/stop")))
+                            .await?;
+                        Ok(VmState::Stopped as i32)
+                    }
+                }
             }
             SessionVmAction::Restart => {
-                let _ = self
-                    .send_empty(self.client.post(self.machine_url(machine_id, "/stop")))
-                    .await;
-                self.send_empty(self.client.post(self.machine_url(machine_id, "/start")))
-                    .await?;
+                let machine = self.get_sandbox(machine_id).await?;
+                if matches!(machine.state.as_deref(), Some("started") | Some("running")) {
+                    let _ = self
+                        .send_empty(self.client.post(self.machine_url(machine_id, "/stop")))
+                        .await;
+                }
+                self.ensure_running(machine_id).await?;
                 Ok(VmState::Running as i32)
             }
         }
@@ -335,26 +446,7 @@ impl SmolControl {
             SandboxError::InvalidResponse(format!("list smol machines decode: {err}"))
         })?;
 
-        Ok(machines
-            .into_iter()
-            .map(|m| {
-                let session_id = m
-                    .labels
-                    .get("session_id")
-                    .cloned()
-                    .unwrap_or_else(|| m.id.clone());
-                let state = m.proto_state();
-                SessionInfo {
-                    session_id,
-                    vm_id: m.id.clone(),
-                    name: m.name.unwrap_or(m.id),
-                    state,
-                    parent_session_id: m.parent_machine_id,
-                    fork_id: m.root_checkpoint_id,
-                    metadata: m.labels,
-                }
-            })
-            .collect())
+        Ok(machines.into_iter().map(|m| m.session_info()).collect())
     }
 
     pub(crate) async fn read_file(&self, machine_id: &str, path: &str) -> Result<Vec<u8>> {
@@ -459,13 +551,27 @@ impl SmolControl {
             timeout_seconds: timeout_secs.or(Some(self.cfg.timeout_secs)),
             background: None,
         };
-        let response = self
-            .send(
+        let response = match self
+            .send_raw(
                 self.client
                     .post(self.machine_url(machine_id, "/exec"))
                     .json(&body),
             )
-            .await?;
+            .await?
+        {
+            Ok(resp) => resp,
+            Err((StatusCode::CONFLICT, _)) => {
+                // Machine may have been paused/stopped since attach; bring it back once and retry.
+                self.ensure_running(machine_id).await?;
+                self.send(
+                    self.client
+                        .post(self.machine_url(machine_id, "/exec"))
+                        .json(&body),
+                )
+                .await?
+            }
+            Err((status, body)) => return Err(map_http_error(status, &body)),
+        };
         decode_json(response, "exec on smol machine").await
     }
 
@@ -487,15 +593,13 @@ impl SmolControl {
         tokio::spawn(async move {
             match control.exec_raw(&mid, argv, env, None, timeout_secs).await {
                 Ok(res) => {
-                    if !res.stdout.is_empty() {
-                        let _ = event_tx
-                            .send(Ok(ExecEvent::Stdout(res.stdout.into_bytes())))
-                            .await;
+                    let stdout = res.stdout_bytes();
+                    if !stdout.is_empty() {
+                        let _ = event_tx.send(Ok(ExecEvent::Stdout(stdout))).await;
                     }
-                    if !res.stderr.is_empty() {
-                        let _ = event_tx
-                            .send(Ok(ExecEvent::Stderr(res.stderr.into_bytes())))
-                            .await;
+                    let stderr = res.stderr_bytes();
+                    if !stderr.is_empty() {
+                        let _ = event_tx.send(Ok(ExecEvent::Stderr(stderr))).await;
                     }
                     let _ = event_tx.send(Ok(ExecEvent::Exit(res.exit_code))).await;
                 }
@@ -625,6 +729,10 @@ pub(crate) struct SmolMachine {
     #[serde(default)]
     pub state: Option<String>,
     #[serde(default)]
+    pub ready: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
     pub parent_machine_id: Option<String>,
     #[serde(default)]
     pub root_checkpoint_id: Option<String>,
@@ -635,9 +743,9 @@ pub(crate) struct SmolMachine {
 impl SmolMachine {
     pub(crate) fn proto_state(&self) -> i32 {
         match self.state.as_deref().unwrap_or("") {
-            "started" | "running" => VmState::Running as i32,
-            "paused" => VmState::Paused as i32,
-            "stopped" | "created" => VmState::Stopped as i32,
+            "started" | "running" | "starting" | "resuming" => VmState::Running as i32,
+            "paused" | "pausing" => VmState::Paused as i32,
+            "stopped" | "stopping" | "created" => VmState::Stopped as i32,
             _ => VmState::Unspecified as i32,
         }
     }
@@ -647,17 +755,22 @@ impl SmolMachine {
             session_id: self
                 .labels
                 .get(crate::META_SESSION_ID)
+                .or_else(|| self.labels.get("session_id"))
                 .cloned()
                 .unwrap_or_else(|| self.id.clone()),
             vm_id: self.id.clone(),
-            name: self.name.clone().unwrap_or_default(),
+            name: self.name.clone().unwrap_or_else(|| self.id.clone()),
             state: self.proto_state(),
             parent_session_id: self
                 .labels
                 .get("chevalier.parent_session_id")
                 .cloned()
                 .or_else(|| self.parent_machine_id.clone()),
-            fork_id: self.labels.get("chevalier.fork_id").cloned(),
+            fork_id: self
+                .labels
+                .get("chevalier.fork_id")
+                .cloned()
+                .or_else(|| self.root_checkpoint_id.clone()),
             metadata: self.labels.clone(),
         }
     }
@@ -691,9 +804,9 @@ struct SmolResources {
     #[serde(skip_serializing_if = "Option::is_none")]
     cpus: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    memory_mib: Option<u32>,
+    memory_mb: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    disk_mib: Option<u32>,
+    disk_gb: Option<u32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -755,9 +868,29 @@ struct SmolExecResponse {
     #[serde(default)]
     stdout: String,
     #[serde(default)]
+    stdout_b64: Option<String>,
+    #[serde(default)]
     stderr: String,
     #[serde(default)]
+    stderr_b64: Option<String>,
+    #[serde(default)]
     exit_code: i32,
+}
+
+impl SmolExecResponse {
+    fn stdout_bytes(&self) -> Vec<u8> {
+        self.stdout_b64
+            .as_deref()
+            .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
+            .unwrap_or_else(|| self.stdout.as_bytes().to_vec())
+    }
+
+    fn stderr_bytes(&self) -> Vec<u8> {
+        self.stderr_b64
+            .as_deref()
+            .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
+            .unwrap_or_else(|| self.stderr.as_bytes().to_vec())
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -790,24 +923,23 @@ fn build_resources(
     let cpus = limits
         .and_then(|l| u32::try_from(l.vcpu).ok().filter(|v| *v > 0))
         .or(cfg.default_cpu_count);
-    let memory_mib = limits
+    let memory_mb = limits
         .and_then(|l| u32::try_from(l.memory_mb).ok().filter(|v| *v > 0))
         .or(cfg.default_memory_mb);
-    let disk_mib = limits
-        .and_then(|l| {
-            u32::try_from(l.disk_gb)
-                .ok()
-                .filter(|v| *v > 0)
-                .map(|gb| gb * 1024)
-        })
-        .or(cfg.default_disk_mb);
-    if cpus.is_none() && memory_mib.is_none() && disk_mib.is_none() {
+    let disk_gb = limits
+        .and_then(|l| u32::try_from(l.disk_gb).ok().filter(|v| *v > 0))
+        .or_else(|| {
+            cfg.default_disk_mb
+                .filter(|&mb| mb > 0)
+                .map(|mb| mb.div_ceil(1024))
+        });
+    if cpus.is_none() && memory_mb.is_none() && disk_gb.is_none() {
         None
     } else {
         Some(SmolResources {
             cpus,
-            memory_mib,
-            disk_mib,
+            memory_mb,
+            disk_gb,
         })
     }
 }
@@ -915,11 +1047,141 @@ mod tests {
             id: "mach-1".into(),
             name: None,
             state: Some("started".into()),
+            ready: true,
+            error: None,
             parent_machine_id: None,
             root_checkpoint_id: None,
             labels: HashMap::new(),
         };
         assert_eq!(m.proto_state(), VmState::Running as i32);
+
+        let pausing = SmolMachine {
+            state: Some("pausing".into()),
+            ready: false,
+            ..m.clone()
+        };
+        assert_eq!(pausing.proto_state(), VmState::Paused as i32);
+
+        let mut labeled = m.clone();
+        labeled
+            .labels
+            .insert(crate::META_SESSION_ID.into(), "nym-sess-1".into());
+        assert_eq!(labeled.session_info().session_id, "nym-sess-1");
+    }
+
+    #[test]
+    fn resources_serialize_with_smol_openapi_keys() {
+        let res = SmolResources {
+            cpus: Some(2),
+            memory_mb: Some(4096),
+            disk_gb: Some(20),
+        };
+        let value = serde_json::to_value(&res).expect("serialize resources");
+        assert_eq!(value["cpus"], 2);
+        assert_eq!(value["memoryMb"], 4096);
+        assert_eq!(value["diskGb"], 20);
+    }
+
+    #[test]
+    fn exec_response_prefers_untruncated_base64_streams() {
+        let resp: SmolExecResponse = serde_json::from_str(
+            r#"{"stdout":"trunc","stdoutB64":"ZnVsbC1vdXRwdXQ=","stderr":"e","stderrB64":"ZXJy","exitCode":0}"#,
+        )
+        .expect("decode exec response");
+        assert_eq!(resp.stdout_bytes(), b"full-output");
+        assert_eq!(resp.stderr_bytes(), b"err");
+    }
+
+    #[tokio::test]
+    async fn ensure_running_uses_resume_for_paused_and_waits_for_ready() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let calls = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let get_count = Arc::new(AtomicUsize::new(0));
+        let calls_srv = calls.clone();
+        let get_srv = get_count.clone();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..5 {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.expect("read");
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("").to_string();
+                calls_srv.lock().await.push(first_line.clone());
+
+                let (status, body) = if first_line.starts_with("GET /v1/machines/mach-1 ") {
+                    let idx = get_srv.fetch_add(1, Ordering::SeqCst);
+                    match idx {
+                        0 => (
+                            "200 OK",
+                            r#"{"id":"mach-1","state":"pausing","ready":false}"#,
+                        ),
+                        1 => (
+                            "200 OK",
+                            r#"{"id":"mach-1","state":"paused","ready":false}"#,
+                        ),
+                        2 => (
+                            "200 OK",
+                            r#"{"id":"mach-1","state":"started","ready":false}"#,
+                        ),
+                        _ => (
+                            "200 OK",
+                            r#"{"id":"mach-1","state":"started","ready":true}"#,
+                        ),
+                    }
+                } else if first_line.starts_with("POST /v1/machines/mach-1/resume ") {
+                    (
+                        "200 OK",
+                        r#"{"id":"mach-1","state":"started","ready":false}"#,
+                    )
+                } else {
+                    (
+                        "409 Conflict",
+                        r#"{"code":"conflict","detail":"unexpected route"}"#,
+                    )
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).await.expect("write");
+            }
+        });
+
+        let cfg = SmolBackendConfig {
+            api_url: format!("http://{addr}"),
+            api_key: "smk_test".into(),
+            ..SmolBackendConfig::default()
+        };
+        let control = SmolControl::new(cfg).expect("control");
+        control
+            .ensure_running("mach-1")
+            .await
+            .expect("ensure_running should resume and wait for ready");
+        server.await.expect("server");
+
+        let recorded = calls.lock().await.clone();
+        assert!(
+            recorded
+                .iter()
+                .any(|c| c.starts_with("POST /v1/machines/mach-1/resume ")),
+            "expected /resume call, got {recorded:?}"
+        );
+        assert!(
+            !recorded
+                .iter()
+                .any(|c| c.starts_with("POST /v1/machines/mach-1/start ")),
+            "must not call /start on paused machine, got {recorded:?}"
+        );
     }
 
     #[tokio::test]
