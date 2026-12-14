@@ -4972,11 +4972,28 @@ impl Sandbox {
             let provider_id = self.managed_provider_session_id(session_id).await;
             return control.get_sandbox(&provider_id).await?.session_info();
         }
+        if let ControlBackend::Managed(ManagedControl::Smol(control)) = &self.inner.control_backend
+        {
+            let provider_id = self.managed_provider_session_id(session_id).await;
+            let info = match control.get_sandbox(&provider_id).await {
+                Ok(machine) => machine.session_info(),
+                Err(SandboxError::SessionNotFound(_)) if provider_id == session_id => control
+                    .list_sessions()
+                    .await?
+                    .into_iter()
+                    .find(|session| session.session_id == session_id)
+                    .ok_or_else(|| SandboxError::SessionNotFound(session_id.to_string()))?,
+                Err(error) => return Err(error),
+            };
+            self.bind_managed_session_alias(session_id, &info.vm_id)
+                .await;
+            return Ok(info);
+        }
         let ControlBackend::Managed(ManagedControl::Freestyle(control)) =
             &self.inner.control_backend
         else {
             return Err(SandboxError::Unsupported(
-                "session_info is only available for Freestyle sessions".to_string(),
+                "session_info is only available for provider-managed sessions".to_string(),
             ));
         };
         let vm = self.freestyle_vm(control, session_id).await?;
@@ -5038,6 +5055,30 @@ impl Sandbox {
                 self.clone(),
                 session_id.to_string(),
                 sandbox.sandbox_id,
+                control.api_url().to_string(),
+                None,
+                Vec::new(),
+            ));
+        }
+        if let ControlBackend::Managed(ManagedControl::Smol(control)) = &self.inner.control_backend
+        {
+            let provider_id = self.managed_provider_session_id(session_id).await;
+            let vm_id = match control.get_sandbox(&provider_id).await {
+                Ok(machine) => machine.id,
+                Err(SandboxError::SessionNotFound(_)) if provider_id == session_id => control
+                    .list_sessions()
+                    .await?
+                    .into_iter()
+                    .find(|session| session.session_id == session_id)
+                    .map(|session| session.vm_id)
+                    .ok_or_else(|| SandboxError::SessionNotFound(session_id.to_string()))?,
+                Err(error) => return Err(error),
+            };
+            self.bind_managed_session_alias(session_id, &vm_id).await;
+            return Ok(Session::new_with_backend(
+                self.clone(),
+                session_id.to_string(),
+                vm_id,
                 control.api_url().to_string(),
                 None,
                 Vec::new(),

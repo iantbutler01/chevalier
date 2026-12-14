@@ -641,6 +641,26 @@ impl SmolMachine {
             _ => VmState::Unspecified as i32,
         }
     }
+
+    pub(crate) fn session_info(&self) -> crate::SessionInfo {
+        crate::SessionInfo {
+            session_id: self
+                .labels
+                .get(crate::META_SESSION_ID)
+                .cloned()
+                .unwrap_or_else(|| self.id.clone()),
+            vm_id: self.id.clone(),
+            name: self.name.clone().unwrap_or_default(),
+            state: self.proto_state(),
+            parent_session_id: self
+                .labels
+                .get("chevalier.parent_session_id")
+                .cloned()
+                .or_else(|| self.parent_machine_id.clone()),
+            fork_id: self.labels.get("chevalier.fork_id").cloned(),
+            metadata: self.labels.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
