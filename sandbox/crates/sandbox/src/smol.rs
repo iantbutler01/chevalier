@@ -5,10 +5,15 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use bytes::Bytes;
+use futures::{SinkExt, StreamExt};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use uuid::Uuid;
 
 use crate::proto::bracket::portproxy::v1::DirectoryEntry;
@@ -16,13 +21,14 @@ use crate::proto::vmd::v1::VmState;
 use crate::{
     ExecEvent, ExecHandle, ExecInput, ExecOptions, ForkOptions, ForkResult,
     MOUNT_CREDENTIAL_PLACEHOLDER, Result, Sandbox, SandboxError, Session, SessionInfo,
-    SessionVmAction, SharedMount, ShellHandle, ShellOptions, SmolBackendConfig,
-    render_shared_mount_template,
+    SessionVmAction, SharedMount, ShellEvent, ShellHandle, ShellInput, ShellOptions,
+    SmolBackendConfig, render_shared_mount_template,
 };
 
 const DEFAULT_IMAGE: &str = "library/ubuntu:24.04";
 const READY_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 const READY_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const MAX_RESUMABLE_STDIN_FRAME: usize = 65_536;
 
 #[derive(Clone)]
 pub(crate) struct SmolControl {
@@ -615,14 +621,281 @@ impl SmolControl {
         })
     }
 
-    pub(crate) async fn shell(
-        &self,
-        _machine_id: &str,
-        _opts: ShellOptions,
-    ) -> Result<ShellHandle> {
-        Err(SandboxError::Unsupported(
-            "interactive PTY shell is not yet implemented for Smol Machines; use exec".to_string(),
-        ))
+    pub(crate) async fn shell(&self, machine_id: &str, opts: ShellOptions) -> Result<ShellHandle> {
+        let program = opts.shell.unwrap_or_else(|| "/bin/sh".to_string());
+        let mut command = Vec::with_capacity(1 + opts.args.len());
+        command.push(program);
+        command.extend(opts.args);
+
+        let body = SmolResumableExecBody {
+            command,
+            cwd: opts.cwd.filter(|cwd| !cwd.trim().is_empty()),
+            env: (!opts.env.is_empty()).then_some(opts.env),
+            tty: true,
+            interactive: true,
+            cols: opts.cols,
+            rows: opts.rows,
+            wait_seconds: 0,
+        };
+        let response = match self
+            .send_raw(
+                self.client
+                    .post(self.machine_url(machine_id, "/execs"))
+                    .json(&body),
+            )
+            .await?
+        {
+            Ok(resp) => resp,
+            Err((StatusCode::CONFLICT, _)) => {
+                self.ensure_running(machine_id).await?;
+                self.send(
+                    self.client
+                        .post(self.machine_url(machine_id, "/execs"))
+                        .json(&body),
+                )
+                .await?
+            }
+            Err((status, err_body)) => return Err(map_http_error(status, &err_body)),
+        };
+        let created: SmolResumableExec = decode_json(response, "create smol pty exec").await?;
+        let exec_id = created.exec_id.clone();
+
+        let (input_tx, mut input_rx) = mpsc::channel::<ShellInput>(64);
+        let (event_tx, event_rx) = mpsc::channel::<Result<ShellEvent>>(128);
+
+        let initial_chunks: Vec<Vec<u8>> = created
+            .output
+            .iter()
+            .filter_map(|chunk| {
+                base64::engine::general_purpose::STANDARD
+                    .decode(&chunk.data)
+                    .ok()
+                    .filter(|bytes| !bytes.is_empty())
+            })
+            .collect();
+
+        if created.done {
+            let exit_code = created
+                .exit_code
+                .unwrap_or_else(|| if created.error.is_some() { 1 } else { 0 });
+            let cleanup_control = self.clone();
+            let cleanup_mid = machine_id.to_string();
+            let cleanup_eid = exec_id;
+            tokio::spawn(async move {
+                for bytes in initial_chunks {
+                    if event_tx.send(Ok(ShellEvent::Output(bytes))).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = event_tx.send(Ok(ShellEvent::Exit(exit_code))).await;
+                let _ = cleanup_control
+                    .delete_resumable_exec(&cleanup_mid, &cleanup_eid)
+                    .await;
+            });
+            return Ok(ShellHandle {
+                input: input_tx,
+                events: Box::pin(ReceiverStream::new(event_rx)),
+            });
+        }
+
+        let ws_url = format!(
+            "{}/v1/machines/{}/execs/{}/attach?after={}",
+            websocket_api_url(&self.cfg.api_url),
+            urlencoding::encode(machine_id),
+            urlencoding::encode(&exec_id),
+            created.next
+        );
+        let mut request = ws_url
+            .as_str()
+            .into_client_request()
+            .map_err(|err| SandboxError::InvalidEndpoint(format!("smol pty url: {err}")))?;
+        request.headers_mut().insert(
+            reqwest::header::AUTHORIZATION,
+            format!("Bearer {}", self.cfg.api_key)
+                .parse()
+                .map_err(|err| SandboxError::InvalidConfig(format!("smol auth header: {err}")))?,
+        );
+        let (mut ws, ws_resp) = match connect_async(request).await {
+            Ok(connected) => connected,
+            Err(err) => {
+                let _ = self.delete_resumable_exec(machine_id, &exec_id).await;
+                return Err(SandboxError::DaemonUnavailable(format!(
+                    "smol pty websocket connect: {err}"
+                )));
+            }
+        };
+        if ws_resp.status() != StatusCode::SWITCHING_PROTOCOLS {
+            let _ = self.delete_resumable_exec(machine_id, &exec_id).await;
+            return Err(SandboxError::InvalidResponse(format!(
+                "smol pty websocket returned {}",
+                ws_resp.status()
+            )));
+        }
+
+        let cleanup_control = self.clone();
+        let cleanup_mid = machine_id.to_string();
+        let cleanup_eid = exec_id;
+
+        tokio::spawn(async move {
+            for bytes in initial_chunks {
+                if event_tx.send(Ok(ShellEvent::Output(bytes))).await.is_err() {
+                    let _ = ws.close(None).await;
+                    let _ = cleanup_control
+                        .delete_resumable_exec(&cleanup_mid, &cleanup_eid)
+                        .await;
+                    return;
+                }
+            }
+
+            let mut seq: u64 = 0;
+            loop {
+                tokio::select! {
+                    maybe_input = input_rx.recv() => {
+                        match maybe_input {
+                            Some(ShellInput::Data(data)) => {
+                                if data.is_empty() {
+                                    continue;
+                                }
+                                let mut send_failed = false;
+                                for chunk in data.chunks(MAX_RESUMABLE_STDIN_FRAME) {
+                                    seq = seq.saturating_add(1);
+                                    let mut buf = Vec::with_capacity(8 + chunk.len());
+                                    buf.extend_from_slice(&seq.to_be_bytes());
+                                    buf.extend_from_slice(chunk);
+                                    if ws.send(Message::Binary(Bytes::from(buf))).await.is_err() {
+                                        send_failed = true;
+                                        break;
+                                    }
+                                }
+                                if send_failed {
+                                    break;
+                                }
+                            }
+                            Some(ShellInput::Resize { cols, rows }) => {
+                                let msg = serde_json::json!({
+                                    "type": "resize",
+                                    "cols": cols,
+                                    "rows": rows,
+                                })
+                                .to_string();
+                                if ws.send(Message::Text(msg.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(ShellInput::Eof) => {
+                                seq = seq.saturating_add(1);
+                                let msg = serde_json::json!({
+                                    "type": "eof",
+                                    "seq": seq,
+                                })
+                                .to_string();
+                                if ws.send(Message::Text(msg.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            None => {
+                                let _ = ws
+                                    .send(Message::Text(r#"{"type":"terminate"}"#.into()))
+                                    .await;
+                                let _ = ws.close(None).await;
+                                break;
+                            }
+                        }
+                    }
+                    maybe_frame = ws.next() => {
+                        match maybe_frame {
+                            Some(Ok(Message::Binary(data))) => {
+                                if data.len() < 9 {
+                                    continue;
+                                }
+                                let mut offset_bytes = [0u8; 8];
+                                offset_bytes.copy_from_slice(&data[1..9]);
+                                let offset = u64::from_be_bytes(offset_bytes);
+                                let payload = &data[9..];
+                                let next_offset = offset.saturating_add(payload.len() as u64);
+                                if !payload.is_empty()
+                                    && event_tx
+                                        .send(Ok(ShellEvent::Output(payload.to_vec())))
+                                        .await
+                                        .is_err()
+                                {
+                                    let _ = ws
+                                        .send(Message::Text(r#"{"type":"terminate"}"#.into()))
+                                        .await;
+                                    let _ = ws.close(None).await;
+                                    break;
+                                }
+                                let ack = serde_json::json!({
+                                    "type": "ack",
+                                    "offset": next_offset,
+                                })
+                                .to_string();
+                                if ws.send(Message::Text(ack.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(Ok(Message::Text(text))) => {
+                                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+                                    && val.get("type").and_then(|v| v.as_str()) == Some("exit")
+                                {
+                                    let code = val
+                                        .get("exitCode")
+                                        .and_then(|v| v.as_i64())
+                                        .map(|v| v as i32)
+                                        .unwrap_or_else(|| {
+                                            if val.get("error").and_then(|v| v.as_str()).is_some() {
+                                                1
+                                            } else {
+                                                0
+                                            }
+                                        });
+                                    let _ = event_tx.send(Ok(ShellEvent::Exit(code))).await;
+                                    let _ = ws.close(None).await;
+                                    break;
+                                }
+                            }
+                            Some(Ok(Message::Ping(payload))) => {
+                                if ws.send(Message::Pong(payload)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => {}
+                            Some(Ok(Message::Close(_))) | None => break,
+                            Some(Err(err)) => {
+                                let _ = event_tx
+                                    .send(Err(SandboxError::DaemonUnavailable(format!(
+                                        "smol pty websocket: {err}"
+                                    ))))
+                                    .await;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let _ = cleanup_control
+                .delete_resumable_exec(&cleanup_mid, &cleanup_eid)
+                .await;
+        });
+
+        Ok(ShellHandle {
+            input: input_tx,
+            events: Box::pin(ReceiverStream::new(event_rx)),
+        })
+    }
+
+    async fn delete_resumable_exec(&self, machine_id: &str, exec_id: &str) -> Result<()> {
+        match self
+            .send_empty(self.client.delete(self.machine_url(
+                machine_id,
+                &format!("/execs/{}", urlencoding::encode(exec_id)),
+            )))
+            .await
+        {
+            Ok(()) | Err(SandboxError::SessionNotFound(_)) => Ok(()),
+            Err(err) => Err(err),
+        }
     }
 
     pub(crate) async fn create_checkpoint(
@@ -895,6 +1168,45 @@ impl SmolExecResponse {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct SmolResumableExecBody {
+    command: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    env: Option<HashMap<String, String>>,
+    tty: bool,
+    interactive: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cols: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rows: Option<u16>,
+    wait_seconds: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SmolResumableExecChunk {
+    data: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SmolResumableExec {
+    exec_id: String,
+    #[serde(default)]
+    done: bool,
+    #[serde(default)]
+    exit_code: Option<i32>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    next: u64,
+    #[serde(default)]
+    output: Vec<SmolResumableExecChunk>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct SmolForkBody {
     name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -952,6 +1264,17 @@ fn normalize_api_url(raw: &str) -> Result<String> {
         ));
     }
     Ok(trimmed.to_string())
+}
+
+fn websocket_api_url(api_url: &str) -> String {
+    let base = api_url.trim_end_matches('/');
+    if let Some(rest) = base.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = base.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        format!("wss://{base}")
+    }
 }
 
 fn encode_file_path(path: &str) -> String {
@@ -1182,6 +1505,163 @@ mod tests {
                 .any(|c| c.starts_with("POST /v1/machines/mach-1/start ")),
             "must not call /start on paused machine, got {recorded:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn shell_streams_pty_over_resumable_exec_websocket() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_hdr_async;
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let deleted = Arc::new(tokio::sync::Mutex::new(false));
+        let deleted_srv = deleted.clone();
+
+        let server = tokio::spawn(async move {
+            // 1) POST /v1/machines/mach-1/execs
+            let (mut stream, _) = listener.accept().await.expect("accept create");
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).await.expect("read create");
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.starts_with("POST /v1/machines/mach-1/execs "));
+            assert!(req.contains("\"tty\":true"));
+            assert!(req.contains("\"interactive\":true"));
+            let body = r#"{"execId":"exec-42","state":"running","done":false,"output":[],"next":0,"start":0,"end":0,"stdinApplied":0,"tty":true,"interactive":true,"createdAt":1}"#;
+            let resp = format!(
+                "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).await.expect("write 201");
+            drop(stream);
+
+            // 2) WS GET /v1/machines/mach-1/execs/exec-42/attach?after=0
+            let (ws_stream, _) = listener.accept().await.expect("accept ws");
+            let mut ws = accept_hdr_async(ws_stream, |req: &Request, resp: Response| {
+                assert_eq!(
+                    req.uri().path_and_query().unwrap().as_str(),
+                    "/v1/machines/mach-1/execs/exec-42/attach?after=0"
+                );
+                assert_eq!(
+                    req.headers().get("authorization").unwrap(),
+                    "Bearer smk_test"
+                );
+                Ok(resp)
+            })
+            .await
+            .expect("ws accept");
+
+            ws.send(Message::Text(
+                r#"{"type":"hello","next":0,"stdinApplied":0}"#.into(),
+            ))
+            .await
+            .expect("hello");
+
+            // Expect binary stdin frame seq=1 with b"hi\n"
+            let stdin_frame = ws.next().await.expect("stdin").expect("stdin ok");
+            let Message::Binary(data) = stdin_frame else {
+                panic!("expected binary stdin frame, got {stdin_frame:?}");
+            };
+            assert_eq!(&data[..8], &1u64.to_be_bytes());
+            assert_eq!(&data[8..], b"hi\n");
+
+            // Expect resize frame
+            let resize_frame = ws.next().await.expect("resize").expect("resize ok");
+            let Message::Text(resize_txt) = resize_frame else {
+                panic!("expected resize text frame");
+            };
+            let resize_val: serde_json::Value = serde_json::from_str(&resize_txt).unwrap();
+            assert_eq!(resize_val["type"], "resize");
+            assert_eq!(resize_val["cols"], 120);
+            assert_eq!(resize_val["rows"], 40);
+
+            // Send binary stdout frame stream=1, offset=0, payload=b"hello\r\n"
+            let mut out = Vec::with_capacity(9 + 7);
+            out.push(1u8);
+            out.extend_from_slice(&0u64.to_be_bytes());
+            out.extend_from_slice(b"hello\r\n");
+            ws.send(Message::Binary(Bytes::from(out)))
+                .await
+                .expect("send stdout");
+
+            // Expect ack offset=7
+            let ack_frame = ws.next().await.expect("ack").expect("ack ok");
+            let Message::Text(ack_txt) = ack_frame else {
+                panic!("expected ack text frame");
+            };
+            let ack_val: serde_json::Value = serde_json::from_str(&ack_txt).unwrap();
+            assert_eq!(ack_val["type"], "ack");
+            assert_eq!(ack_val["offset"], 7);
+
+            // Send exit frame
+            ws.send(Message::Text(r#"{"type":"exit","exitCode":0}"#.into()))
+                .await
+                .expect("send exit");
+            let _ = ws.close(None).await;
+
+            // 3) DELETE /v1/machines/mach-1/execs/exec-42
+            let (mut del_stream, _) = listener.accept().await.expect("accept delete");
+            let mut del_buf = [0u8; 4096];
+            let dn = del_stream.read(&mut del_buf).await.expect("read delete");
+            let del_req = String::from_utf8_lossy(&del_buf[..dn]);
+            assert!(del_req.starts_with("DELETE /v1/machines/mach-1/execs/exec-42 "));
+            del_stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await
+                .expect("write 204");
+            *deleted_srv.lock().await = true;
+        });
+
+        let cfg = SmolBackendConfig {
+            api_url: format!("http://{addr}"),
+            api_key: "smk_test".into(),
+            ..SmolBackendConfig::default()
+        };
+        let control = SmolControl::new(cfg).expect("control");
+        let mut handle = control
+            .shell(
+                "mach-1",
+                ShellOptions {
+                    shell: Some("/bin/sh".into()),
+                    args: vec!["-i".into()],
+                    env: HashMap::new(),
+                    cwd: Some("/root".into()),
+                    cols: Some(80),
+                    rows: Some(24),
+                },
+            )
+            .await
+            .expect("open smol shell");
+
+        handle
+            .input
+            .send(ShellInput::Data(b"hi\n".to_vec()))
+            .await
+            .expect("send stdin");
+        handle
+            .input
+            .send(ShellInput::Resize {
+                cols: 120,
+                rows: 40,
+            })
+            .await
+            .expect("send resize");
+
+        let ev1 = handle.events.next().await.expect("output").expect("ok");
+        match ev1 {
+            ShellEvent::Output(bytes) => assert_eq!(bytes, b"hello\r\n"),
+            other => panic!("expected Output, got {other:?}"),
+        }
+        let ev2 = handle.events.next().await.expect("exit").expect("ok");
+        match ev2 {
+            ShellEvent::Exit(code) => assert_eq!(code, 0),
+            other => panic!("expected Exit(0), got {other:?}"),
+        }
+
+        server.await.expect("server");
+        assert!(*deleted.lock().await);
     }
 
     #[tokio::test]
